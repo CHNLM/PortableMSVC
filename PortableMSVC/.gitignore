@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 运行产物（下载缓存 / 生成的工具链 / 压缩包 / 旧目录备份）
+downloads/
+PortableMSVC/
+PortableMSVC.bak-*/
+*.7z
+*.zip
+
+# 构建产物（Nuitka standalone / 通用构建缓存）
+build/
+dist/
+*.spec.bak
+*.build/
+*.dist/
+.nuitka/
+
+# 日志
+logs/
+app.log*
+
+# 静态检查 / 覆盖率缓存
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 便携配置（程序同目录的 INI）
+PortableMSVC.ini

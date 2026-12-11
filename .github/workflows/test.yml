@@ -1,0 +1,125 @@
+# 测试与静态检查：push / PR 时运行，被发版工作流以 workflow_call 复用。
+#
+# 设计取舍：CI 不安装 PySide6。
+#   - Release 发布的是工具链压缩包，不含 GUI，UI 冒烟用例不影响发布产物；
+#   - PySide6 全家桶体积大，为 16 个冒烟用例占用带宽与 runner 时间不划算；
+#   - UI / worker 用例在本地 .venv（已装 PySide6）跑全量，缺失时自动跳过。
+# 因此 CI 只安装 dev 组（ruff / mypy / coverage），跳过项目运行依赖。
+#
+# 结果呈现：各检查步骤都保留日志并 continue-on-error，最后一步把逐项结果
+# 写入运行摘要（$GITHUB_STEP_SUMMARY），失败项附带日志尾部；任一失败时该步返回 1。
+name: 测试与静态检查
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# 索引源策略：固定官方 PyPI，不使用国内镜像（镜像只用于本地开发）。
+# 原因：镜像 URL 会进入 uv.lock 的 source，等于把 CI 的可用性与供应链交给第三方；
+# GitHub runner 访问官方源通常更快；uv 也没有“超时后自动切换下一个源”的可靠机制。
+# 这里只加超时与重试作为网络抖动的预案。
+env:
+  UV_HTTP_TIMEOUT: "120"
+  UV_HTTP_RETRIES: "5"
+  # 显式声明“CI 不跑 GUI 冒烟”：即使将来误装了 PySide6，也不会误跑 UI 用例
+  PORTABLEMSVC_SKIP_GUI: "1"
+
+# 同一分支连续推送时取消旧任务，避免排队浪费额度
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试 / lint / 类型 / 覆盖率
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 uv（含 Python 3.13）
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      # 只装 dev 组：不下载 PySide6 等运行依赖（UI 用例自动 skip）
+      - name: 安装检查工具
+        run: uv sync --frozen --only-group dev
+
+      # 各检查步骤统一模式：输出同时写日志文件，失败也保留（供摘要展示），
+      # 并用 continue-on-error 让后续检查继续执行，最后由汇总步骤统一判定。
+      - name: ruff lint
+        id: ruff
+        continue-on-error: true
+        working-directory: PortableMSVC
+        run: |
+          set +e
+          uv run --no-sync ruff check . > ruff.log 2>&1
+          rc=$?
+          cat ruff.log
+          exit $rc
+
+      - name: ruff 格式检查
+        id: ruff_format
+        continue-on-error: true
+        working-directory: PortableMSVC
+        run: |
+          set +e
+          uv run --no-sync ruff format --check . > ruff-format.log 2>&1
+          rc=$?
+          cat ruff-format.log
+          exit $rc
+
+      - name: mypy 类型检查
+        id: mypy
+        continue-on-error: true
+        working-directory: PortableMSVC
+        run: |
+          set +e
+          uv run --no-sync mypy app/core scripts > mypy.log 2>&1
+          rc=$?
+          cat mypy.log
+          exit $rc
+
+      # core / utils 是项目的质量基线：要求 100% 行覆盖。
+      # --rcfile 指向仓库根的 pyproject.toml（覆盖率配置不在应用目录内）。
+      - name: 单元测试（非 GUI，Qt 用例自动跳过）
+        id: unittest
+        continue-on-error: true
+        working-directory: PortableMSVC
+        run: |
+          set +e
+          uv run --no-sync coverage run --rcfile=../pyproject.toml \
+            -m unittest discover -s tests -q > unittest.log 2>&1
+          rc=$?
+          cat unittest.log
+          exit $rc
+
+      - name: 覆盖率门禁
+        id: coverage
+        continue-on-error: true
+        working-directory: PortableMSVC
+        run: |
+          set +e
+          uv run --no-sync coverage report --rcfile=../pyproject.toml \
+            --fail-under=100 > coverage.log 2>&1
+          rc=$?
+          cat coverage.log
+          exit $rc
+
+      # 汇总到 Actions 运行摘要；任一检查未通过时本步失败，job 随之失败
+      - name: 汇总测试结果
+        if: always()
+        working-directory: PortableMSVC
+        env:
+          RUFF: ${{ steps.ruff.outcome }}
+          RUFF_FORMAT: ${{ steps.ruff_format.outcome }}
+          MYPY: ${{ steps.mypy.outcome }}
+          UNITTEST: ${{ steps.unittest.outcome }}
+          COVERAGE: ${{ steps.coverage.outcome }}
+        run: python3 scripts/ci_report.py >> "$GITHUB_STEP_SUMMARY"
