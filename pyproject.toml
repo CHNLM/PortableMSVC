@@ -1,0 +1,75 @@
+[project]
+name = "portablemsvc"
+version = "1.0.0"
+description = "便携版 MSVC 工具链生成器：下载 MSVC + Windows SDK 并生成绿色工具链"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "CHNLM" }]
+keywords = ["msvc", "windows-sdk", "toolchain", "portable", "visual-studio"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+# 安装/运行前的硬性版本门槛（uv / pip 会据此拒绝低版本解释器）
+requires-python = ">=3.13"
+dependencies = [
+    "PySide6>=6.12,<7",
+    "certifi>=2026.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/CHNLM/PortableMSVC"
+Repository = "https://github.com/CHNLM/PortableMSVC"
+Issues = "https://github.com/CHNLM/PortableMSVC/issues"
+
+# 依赖索引策略（有意为之，勿改）：仓库与 CI 固定使用官方 PyPI，uv.lock 的 source 也只
+# 指向官方源。国内网络慢时只在本地临时指定镜像：
+#   uv sync --frozen --default-index https://mirrors.aliyun.com/pypi/simple/
+# 不要把镜像写进本文件或 uv.lock —— 否则 CI 与锁文件都会依赖第三方源（供应链与同步滞后风险）。
+# 如遇网络抖动，可用环境变量兜底：UV_HTTP_TIMEOUT=120、UV_HTTP_RETRIES=5。
+
+# 开发/打包依赖：uv sync 默认安装 dev 组
+[dependency-groups]
+dev = [
+    "coverage>=7.6",
+    "mypy>=1.15",
+    "nuitka>=4.3",
+    "ruff>=0.14",
+]
+
+# ---------------------------------------------------------------- 代码质量
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+# E4/E7/E9 + F：语法与明显错误；I：import 排序；B：常见陷阱；C4：推导式简化
+select = ["E4", "E7", "E9", "F", "I", "B", "C4"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "verify_toolchain"]
+
+[tool.mypy]
+python_version = "3.13"
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+ignore_missing_imports = true
+
+# core / utils 是质量基线：要求 100% 行覆盖（UI / worker 只做冒烟，不纳入门禁）
+# 路径相对应用目录（CI 中用 --rcfile 指向本文件，从 PortableMSVC/ 下执行）
+[tool.coverage.run]
+source = ["app/core", "app/utils"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+precision = 1

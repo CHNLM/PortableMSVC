@@ -1,0 +1,478 @@
+# 每月自动检测 MSVC 最新版本，有更新则构建便携版并发布 GitHub Release
+#
+# 流程：
+#   0. test job（复用 test.yml，ubuntu）：ruff / 格式 / mypy / 测试（非 GUI）/ 覆盖率门禁，
+#      失败时 build 根本不启动；
+#   1. check job（ubuntu，轻量）：解析 VS 通道清单取最新 MSVC 版本，
+#      并算出该版本还缺哪些架构组合（上次失败/未发布的组合会自动补建）；
+#   2. 有更新时才触发 build job（windows，重活）：
+#      按架构组合 matrix 并行构建（自动触发固定 x64,x86 与 x64,arm64）：
+#      无头运行流水线（下载 MSVC+SDK → 解包瘦身 → 生成环境脚本），
+#      随后用产物做可用性自检（编译 hello.cpp / CMake+Ninja / signtool / nmake），
+#      通过后才打包；归档命名为 PortableMSVC-<完整版本>-<架构组合>.7z，每个组合各自创建一个 Release；
+#   3. 无更新时 build job 根本不启动（不消耗 Windows runner 配额）；
+#      手动触发（workflow_dispatch）则忽略更新判断，强制构建单个所选组合。
+#   4. 收尾 job（publish，ubuntu，串行）在全部构建结束后统一：
+#      把本次版本写进 README 顶部「下载」表格（中英两版，各保留 6 行）并提交，
+#      再清理旧 Release（仅保留最近 6 个 = 3 个版本 × 2 个架构组合）。
+#   5. 幂等与并发：Release 已存在且附件完整时跳过重建；concurrency 锁避免并发重复构建。
+#
+# 触发方式：
+#   - schedule: 每月 1 日 02:00 UTC（北京时间 10:00），仅对默认分支生效
+#   - workflow_dispatch: 手动触发，可选择 VS 通道与目标架构组合
+#
+# 注意：
+#   - GitHub 对 60 天无任何提交的仓库会暂停 schedule 触发，届时请手动触发一次
+#   - Release tag 格式: msvc-<完整版本>-<架构组合>，如 msvc-14.42.34433-x64_x86
+name: 每月 MSVC 便携版自动发布
+
+on:
+  schedule:
+    - cron: "0 2 1 * *"   # 每月 1 日 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      vs:
+        description: VS 通道（决定构建哪条工具链通道）
+        # 注意：选项须与 PortableMSVC/app/core/models.py 的 ALL_VS 保持一致
+        type: choice
+        options: ["latest", "2026", "2022"]
+        default: "latest"
+      targets:
+        description: 目标架构组合（手动触发只构建所选组合；自动触发固定构建 x64,x86 与 x64,arm64）
+        type: choice
+        options:
+          - "x64,x86"
+          - "x64"
+          - "arm64"
+          - "x64,arm64"
+          - "x64,x86,arm64"
+        default: "x64,x86"
+
+permissions:
+  contents: write         # 需要创建 Release 并上传附件
+
+# 同一时间只允许一个发布流程运行，避免两个触发并发构建同一版本
+concurrency:
+  group: msvc-release
+  cancel-in-progress: false
+
+# 全局环境：PYTHONUTF8=1 让 Python 以 UTF-8 模式运行（PEP 540），
+# 避免 Windows runner 默认 cp1252 编码下 print 中文抛 UnicodeEncodeError
+#（脚本内也已 reconfigure stdout/stderr 为 UTF-8，此处为双保险）。
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  # 单元测试 / lint / 类型 / 覆盖率统一由可复用工作流执行，
+  # 与 push / PR 触发的检查保持同一份定义，避免两处分叉。
+  test:
+    name: 单元测试
+    uses: ./.github/workflows/test.yml
+
+  check:
+    name: 检测 MSVC 是否有新版本
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.check.outputs.updated }}
+      missing: ${{ steps.check.outputs.missing }}
+      msvc_full: ${{ steps.check.outputs.msvc_full }}
+      sdk_build: ${{ steps.check.outputs.sdk_build }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: 安装依赖
+        run: pip install certifi
+
+      - name: 对比清单版本与已发布 Release
+        id: check
+        run: python PortableMSVC/scripts/check_update.py --vs "${{ inputs.vs || 'latest' }}"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # 把检测结果写入 job 摘要，页面直接可见（无更新 / 有新版本 / 检查失败）
+      - name: 写入检测摘要
+        if: always()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## MSVC 版本检测结果
+          - 状态: \`${{ steps.check.outputs.updated }}\`（true=有新版本或缺组合 / false=无更新 / error=检查失败）
+          - VS 通道: \`${{ inputs.vs || 'latest' }}\`
+          - MSVC: \`${{ steps.check.outputs.msvc_full }}\`
+          - SDK:  \`${{ steps.check.outputs.sdk_build }}\`
+          - 待构建组合: \`${{ steps.check.outputs.missing }}\`
+
+          说明: 自动触发时仅在「有新版本」或「某个架构组合尚未发布成功」时才构建，
+          且只构建缺失的组合（失败重试由该判断自动完成），不消耗多余 Windows runner；
+          手动触发时忽略该判断、强制构建所选组合。
+          EOF
+
+      - name: 打印检测结果
+        if: always()
+        run: |
+          echo "updated = ${{ steps.check.outputs.updated }}"
+          echo "missing = ${{ steps.check.outputs.missing }}"
+          echo "msvc    = ${{ steps.check.outputs.msvc_full }}"
+          echo "sdk     = ${{ steps.check.outputs.sdk_build }}"
+
+  build:
+    name: 构建并发布 ${{ matrix.targets }}
+    needs: [check, test]
+    # 自动触发：有新版本才构建；手动触发：忽略更新判断，强制构建。
+    # 单元测试失败时绝不构建（显式判断 test，避免 !cancelled() 绕过成功条件）。
+    # 手动触发在 check 失败（清单 / GitHub API 抖动）时仍能强制构建：
+    # 否则 GitHub 会隐式附加 success()，依赖 job 会被直接跳过。
+    # 此时版本号 / SDK 号改由归档名与构建输出兜底（见下方发布步骤）。
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.check.outputs.updated == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: windows-latest
+    timeout-minutes: 360   # 单个组合的下载+解包+打包可能耗时较长，上限 6 小时
+    outputs:
+      # 实际工具链版本（如 14.52.37025）：Release tag / README 表格以它为准，
+      # 与包内 VC/Tools/MSVC 目录名一致，用户可用 cl 版本核对
+      msvc_full: ${{ steps.build.outputs.msvc_full }}
+    strategy:
+      fail-fast: false     # 一个组合失败不取消另一个，便于并行排查
+      matrix:
+        # 自动触发只构建 check 报告的缺失组合（失败后会自动补建）；
+        # 手动触发只构建所选组合
+        targets: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.targets)) || fromJSON(needs.check.outputs.missing) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: 安装依赖
+        run: pip install certifi
+
+      # windows runner 预装 7-Zip 但不在 PATH；注入后打包器首选 7z 压缩出 .7z
+      # （若未来镜像移除 7-Zip，packager 会自动回退 tar/zip，此步无害）
+      - name: 启用 7-Zip（若存在）
+        shell: pwsh
+        run: |
+          $seven = "C:\Program Files\7-Zip"
+          if (Test-Path "$seven\7z.exe") {
+            $seven | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+            Write-Output "7-Zip 已加入 PATH"
+          } else {
+            Write-Output "未检测到 7-Zip，将由 tar/PowerShell 回退打包"
+          }
+
+      - name: 构建便携版（${{ matrix.targets }}）
+        id: build
+        working-directory: PortableMSVC
+        env:
+          # GitHub Actions 表达式没有 replace 函数，逗号转下划线放到 pwsh 里做
+          TARGET_COMBO: ${{ matrix.targets }}
+        run: |
+          $slug = $env:TARGET_COMBO -replace ',', '_'
+          python scripts/build_headless.py `
+            --vs "${{ inputs.vs || 'latest' }}" `
+            --host "x64" `
+            --targets "${{ matrix.targets }}" `
+            --output-dir "output/$slug" `
+            --verify
+
+      - name: 创建 GitHub Release 并上传附件
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sdk = "${{ needs.check.outputs.sdk_build }}"
+          $channel = "${{ inputs.vs || 'latest' }}"
+          $combo = "${{ matrix.targets }}"
+          $slug = $combo -replace ',', '_'
+
+          $archive = Get-ChildItem "PortableMSVC/output/$slug/PortableMSVC-*" -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $archive) {
+            Write-Error "未找到 $combo 的归档（output/$slug）"
+            exit 1
+          }
+
+          # 版本号取构建出的实际工具链版本（包内 VC/Tools/MSVC 目录名），
+          # 使 tag / README / 归档名三者一致，用户可用 cl 版本核对；
+          # 清单组件版本另存为备注里的机器可读标记，供 check_update 判断更新
+          $ver = "${{ steps.build.outputs.msvc_full }}"
+          $manifestVer = "${{ needs.check.outputs.msvc_full }}"
+          if (-not $ver) {
+            $m = [regex]::Match($archive.Name, '^PortableMSVC-(\d+(?:\.\d+)+)-')
+            if (-not $m.Success) {
+              Write-Error "无法从归档名解析 MSVC 版本: $($archive.Name)"
+              exit 1
+            }
+            $ver = $m.Groups[1].Value
+            Write-Output "构建未提供版本，按归档名推断: $ver"
+          }
+          # 同理，SDK build 号退化为构建输出的完整版本（如 10.0.28000.0）
+          if (-not $sdk) {
+            $sdkFull = "${{ steps.build.outputs.sdk_version }}"
+            if ($sdkFull -match '^10\.0\.(\d+)') { $sdk = $Matches[1] }
+          }
+          # 主机架构取构建输出的实际值；build 未提供时退化为 workflow 传入的默认 x64
+          $hostArch = "${{ steps.build.outputs.host }}"
+          if (-not $hostArch) { $hostArch = "x64" }
+
+          # tag 带架构后缀：同一版本的不同组合互不冲突
+          $tag = "msvc-$ver-$slug"
+
+          # 幂等：同名 Release 已存在时做结构校验（附件名 / 数量 / 状态 / 体积下限）——
+          # 通过则跳过（重跑安全），不通过则删除重建。
+          # 用 REST 接口取数据，附件的 state / size / digest 字段最完整。
+          # 注意：跨运行不比对字节大小/摘要，因为 7z 含时间戳，同样输入两次打包体积可不同。
+          $relApi = "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
+          gh api $relApi *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $rel = gh api $relApi | ConvertFrom-Json
+            $assets = @($rel.assets | Where-Object {
+              $_.name -like "PortableMSVC-*.7z" -or $_.name -like "PortableMSVC-*.zip"
+            })
+            $complete = (-not $rel.draft) -and
+                        ($assets.Count -eq 1) -and
+                        ($assets[0].state -eq 'uploaded') -and
+                        ($assets[0].size -ge 20MB)
+            if ($complete) {
+              Write-Output "Release $tag 已存在且附件校验通过（$($assets[0].name) $([math]::Round($assets[0].size/1MB)) MB），跳过重建"
+              exit 0
+            }
+            Write-Output "Release $tag 已存在但附件不完整/不匹配，删除后重建"
+            gh release delete $tag --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # 环境脚本按目标架构命名（setup_<arch>.bat / setup_<arch>_install.bat），
+          # 不能写死 x64：手动构建单个 arm64 组合时包里并没有 setup_x64.bat
+          $targetsList = $combo -split ','
+          # 架构组合对外统一显示为 "x64 + x86"（与 README 下载表格表头一致）；
+          # "x64,x86" 只是 workflow matrix 的传参格式，不暴露给用户
+          $comboText = ($targetsList -join " + ")
+          $sessionBats = ($targetsList | ForEach-Object { "setup_$_.bat" }) -join " / "
+          $installBats = ($targetsList | ForEach-Object { "setup_$($_)_install.bat" }) -join " / "
+          $sdkText = if ($sdk) { "10.0.$sdk.0" } else { "未知" }
+
+          $notesLines = @(
+            "## 便携版 MSVC 工具链 v$ver（$comboText）"
+            ""
+            "由 GitHub Actions 自动检测并构建（手动或每月例行）。"
+            ""
+            "### 版本信息"
+            "- MSVC: v$ver"
+            "- Windows SDK: $sdkText"
+            "- VS 通道: $channel"
+            "- 主机架构: $hostArch"
+            "- 目标架构: $comboText"
+            ""
+            "### 使用方法"
+            "1. 解压压缩包到任意目录（包内根目录为 PortableMSVC，绿色便携，无需安装 Visual Studio）"
+            "2. 打开 cmd，执行以下任一脚本配置当前命令行环境（每个目标架构一个，双击不会保留环境）："
+            "   - $sessionBats"
+            "3. 希望长期生效：执行对应的安装脚本（写入当前用户环境变量，免管理员）："
+            "   - $installBats"
+            "4. 重新打开 cmd / IDE 后即可使用 cl.exe / nmake 等工具"
+            ""
+            "### 校验"
+            "下载后请自行计算文件的 SHA-256，与附件旁 GitHub 显示的 sha256 摘要比对，一致后再使用。"
+            ""
+            "### 许可"
+            "使用本工具链即代表已阅读并接受 [Visual Studio 许可协议](https://visualstudio.microsoft.com/license-terms/)。"
+          )
+          # 机器可读标记：清单组件版本可能与工具链版本不同（如 14.52.37032 vs 14.52.37025），
+          # check_update 靠它判断是否已有该清单版本的发布，不能改用 tag 推断
+          if ($manifestVer) {
+            $notesLines += @("", "<!-- msvc-manifest: $manifestVer -->")
+          }
+          $notes = $notesLines -join "`n"
+
+          # 附件只上传归档本身：SHA-256 由 GitHub 直接在附件列表展示（API 的 digest 字段），
+          # 不再额外生成 SHA256SUMS.txt，避免同一份摘要在两个地方维护。
+
+          # 上传后立即自检：同一次上传，附件体积必然等于本地文件；
+          # 若 API 提供 digest（sha256）则再比对一次内容。校验失败删除后重试一次。
+          for ($attempt = 1; $attempt -le 2; $attempt++) {
+            gh release create $tag $archive.FullName `
+              --title $archive.BaseName `
+              --notes $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # 轮询等附件上传完成：API 有延迟，固定等 2 秒容易在慢镜像上误判，
+            # 从而把刚创建成功的 Release 误删重建（最多等 60 秒）
+            # 注意：pwsh 步骤默认 $ErrorActionPreference='stop'，gh 偶发失败会给空输出，
+            # 直接管道给 ConvertFrom-Json 会抛错中断，故先判空再解析
+            $asset = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              $raw = gh api $relApi
+              if (-not $raw) { continue }
+              $created = $raw | ConvertFrom-Json
+              $asset = $created.assets | Where-Object {
+                $_.name -eq $archive.Name -and $_.state -eq 'uploaded'
+              } | Select-Object -First 1
+              if ($asset) { break }
+            }
+            $ok = [bool]$asset -and ($asset.size -eq $archive.Length)
+            if ($ok -and $asset.digest) {
+              $sha = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash.ToLower()
+              $ok = $asset.digest -eq "sha256:$sha"
+            }
+            if ($ok) {
+              Write-Output "Release 已创建并校验通过: $tag（$($asset.size) 字节）"
+              break
+            }
+            if ($attempt -ge 2) {
+              Write-Error "上传校验失败（附件体积/摘要与本地文件不符），请检查网络后手动重试"
+              exit 1
+            }
+            Write-Output "上传校验失败，删除后重试一次: $tag"
+            gh release delete $tag --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  # 收尾 job：并行构建各自发布 Release 后，统一同步双语 README 表格并清理旧版本
+  publish:
+    name: 同步 README 与清理旧 Release
+    needs: [check, build]
+    # build 部分失败也继续（成功的组合仍需写进 README）；全部被取消则跳过
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGET_COMBOS: ${{ inputs.targets || 'x64,x86|x64,arm64' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # 把本次发布的每个架构组合写进 README 顶部「下载」表格（中英两版，各保留最近 6 行）。
+      # 体积与日期直接读已发布 Release 的附件信息，避免在 job 之间传递大文件。
+      # 表格同步属附加工作：失败不应让已发布的 Release 变成失败状态。
+      - name: 同步 README 下载表格
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 版本号用 build job 输出的实际工具链版本（与 tag 一致）；
+          # build 全部被取消 / 未产出时退化为最新一个 msvc-* Release 的 tag，
+          # SDK 号退化为该 Release 说明里的值
+          ver="${{ needs.build.outputs.msvc_full }}"
+          sdk="${{ needs.check.outputs.sdk_build }}"
+          if [ -z "$ver" ]; then
+            newest=$(gh release list --limit 100 --json tagName,createdAt,isDraft \
+              --jq '[.[] | select(.isDraft == false) | select(.tagName | startswith("msvc-"))]
+                    | sort_by(.createdAt) | reverse | .[0].tagName')
+            ver=$(printf '%s' "$newest" | python -c "import re,sys;m=re.match(r'msvc-(\d+(?:\.\d+)+)',sys.stdin.read());print(m.group(1) if m else '')")
+            echo "build 未提供版本，按最新 Release 推断: $ver"
+          fi
+          if [ -z "$ver" ]; then
+            echo "无法确定 MSVC 版本，跳过 README 同步（Release 已发布，不影响下载）"
+            exit 0
+          fi
+          IFS='|' read -ra combos <<< "$TARGET_COMBOS"
+          vs_channel="${{ inputs.vs || 'latest' }}"
+          rows=()
+          tags=()
+          for combo in "${combos[@]}"; do
+            slug="${combo//,/_}"
+            tag="msvc-${ver}-${slug}"
+            if ! gh release view "$tag" --json assets,createdAt,body > /tmp/release.json 2>/dev/null; then
+              echo "跳过 $tag：Release 不存在"
+              continue
+            fi
+            row_sdk="$sdk"
+            if [ -z "$row_sdk" ]; then
+              row_sdk=$(python -c "import json,re;b=json.load(open('/tmp/release.json')).get('body') or '';m=re.search(r'Windows SDK: 10\.0\.(\d+)',b);print(m.group(1) if m else '')")
+            fi
+            if [ -z "$row_sdk" ]; then
+              echo "跳过 $tag：无法确定 Windows SDK build 号"
+              continue
+            fi
+            size=$(python -c "import json;print(json.load(open('/tmp/release.json'))['assets'][0]['size'])")
+            date=$(python -c "import json;print(json.load(open('/tmp/release.json'))['createdAt'][:10].replace('-','/'))")
+            rows+=("${tag}|${row_sdk}|${size}|${date}|${combo}")
+            tags+=("$tag")
+          done
+
+          if [ "${#rows[@]}" -eq 0 ]; then
+            echo "没有可同步的 Release，跳过 README 同步（不影响已发布的下载）"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 仓库里实际存在的 msvc-* Release tag：用于剔除指向已删除 Release 的死链行
+          known=$(gh release list --limit 100 --json tagName,isDraft \
+            --jq '[.[] | select(.isDraft == false) | select(.tagName | startswith("msvc-")) | .tagName] | join(",")') || known=""
+          echo "已知 Release tag: $known"
+
+          apply_rows() {
+            for row in "${rows[@]}"; do
+              IFS='|' read -r t sd sz dt cb <<< "$row"
+              for readme in README.md README.en.md; do
+                python PortableMSVC/scripts/update_readme_releases.py \
+                  --readme "$readme" \
+                  --tag "$t" \
+                  --sdk "$sd" \
+                  --size "$sz" \
+                  --date "$dt" \
+                  --vs "$vs_channel" \
+                  --targets "$cb" \
+                  --known-tags "$known" \
+                  --badge badges/release.json
+              done
+            done
+          }
+
+          # 每次 run 的 checkout 固定在触发时的 SHA；若期间已有别的 run 更新过 README，
+          # 直接 rebase 会在表格同一位置插行而冲突（曾导致 arm64 行静默丢失）。
+          # 因此每轮都先对齐远端最新 main 再生成表格，推送冲突则整轮重试。
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            apply_rows
+            git add README.md README.en.md badges/release.json
+            if git diff --cached --quiet; then
+              echo "README 表格无变化，跳过提交"
+              exit 0
+            fi
+            git commit -m "docs: 同步 README 下载表格（${tags[*]}）"
+            # 生成期间若他人又提交，pull --rebase 仍可能冲突：此时回滚整轮重来
+            if git pull --rebase --autostash && git push; then
+              echo "README 表格已更新并推送"
+              exit 0
+            fi
+            echo "第 $attempt 次同步失败（并发提交冲突），回滚后重试"
+            git rebase --abort 2>/dev/null || true
+          done
+          echo "::error::README 同步连续失败，Release 不受影响，请手动重试"
+          echo "README 同步失败，Release 已发布但下载表格未更新" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      # 仅保留最近 6 个 msvc-* Release（3 个版本 × 2 个架构组合），更旧的删除
+      # （连带 tag，避免堆积与未来冲突）
+      - name: 清理旧 Release（保留最近 6 个）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          list() {
+            gh release list --limit 100 --json tagName,createdAt,isDraft \
+              --jq '[.[] | select(.isDraft == false) | select(.tagName | startswith("msvc-"))]'
+          }
+          count=$(list | jq 'length')
+          if [ "$count" -le 6 ]; then
+            echo "msvc-* Release 共 $count 个，无需清理"
+            exit 0
+          fi
+          while read -r tag; do
+            if [ -z "$tag" ]; then continue; fi
+            echo "删除旧 Release: $tag"
+            gh release delete "$tag" --yes --cleanup-tag
+          done < <(list | jq -r 'sort_by(.createdAt) | reverse | .[6:] | .[].tagName')
+          echo "清理完成，保留: $(list | jq -r 'sort_by(.createdAt) | reverse | .[:6] | map(.tagName) | join(", ")')"

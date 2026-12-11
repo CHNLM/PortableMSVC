@@ -1,0 +1,12 @@
+# 统一换行：仓库与工作区一律使用 LF，避免因各人 core.autocrlf 配置不同产生噪音
+* text=auto eol=lf
+
+# Windows 批处理脚本保持 CRLF（cmd 对 LF 的兼容性不可靠）
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件：不做换行转换，也不参与文本 diff
+*.png binary
+*.ico binary
+*.7z binary
+*.zip binary

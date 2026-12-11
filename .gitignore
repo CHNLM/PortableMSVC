@@ -1,0 +1,13 @@
+# 仓库根目录下的虚拟环境（项目内运行产物规则见 PortableMSVC/.gitignore）
+.venv/
+venv/
+
+# 静态检查 / 覆盖率缓存（跑在硬编码目录时可能落到仓库根）
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 便携配置（开发态 exe 目录 = 仓库根）
+PortableMSVC.ini
