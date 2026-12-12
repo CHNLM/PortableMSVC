@@ -58,7 +58,7 @@
 
 | VC | Windows SDK | Visual Studio | 架构 | 体积 | 打包日期 | 下载 |
 |---|---|---|---|---|---|---|
-| v14.52.37025 | v10.0.28000 | Visual Studio 2026 | x64 + x86 | 209 MB | 2026/12/11 | [.7z](../../releases/tag/msvc-14.52.37025-x64_x86) |
+| v14.52.37025 | v10.0.28000 | Visual Studio 2026 | x64 + x86 | 209 MB | 2026/12/12 | [.7z](../../releases/tag/msvc-14.52.37025-x64_x86) |
 |  |  |  |  |  |  |  |
 |  |  |  |  |  |  |  |
 <!-- releases-table:x64_x86:end -->
