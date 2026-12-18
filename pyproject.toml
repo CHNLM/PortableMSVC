@@ -40,7 +40,7 @@ Issues = "https://github.com/CHNLM/PortableMSVC/issues"
 dev = [
     "coverage>=7.6",
     "mypy>=1.15",
-    "nuitka>=4.3",
+    "nuitka>=4.4.3",
     "ruff>=0.14",
 ]
 
